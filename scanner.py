@@ -1,3 +1,4 @@
+import argparse
 import os
 import re
 import shutil
@@ -223,7 +224,179 @@ def _verbinde_db(config):
     return conn, tunnel
 
 
-def finde_und_speichere_abrechnungen():
+def _normalisiere_vergleichspfad(pfad):
+    normalisiert = os.path.normpath(pfad)
+    return normalisiert.replace("\\", "/").lower()
+
+
+def _verknuepfe_archivdatei_mit_bestehendem_datensatz(cursor, mitarbeiter_id, monat, jahr, voller_pfad):
+    cursor.execute(
+        """
+        SELECT id, archivpfad
+        FROM abrechnungen
+        WHERE mitarbeiter_id = %s
+          AND monat IS NOT DISTINCT FROM %s
+          AND jahr IS NOT DISTINCT FROM %s
+        ORDER BY id
+        LIMIT 1
+        """,
+        (mitarbeiter_id, monat, jahr),
+    )
+    datensatz = cursor.fetchone()
+    if not datensatz:
+        return False
+
+    abrechnung_id, bestehender_archivpfad = datensatz
+    if bestehender_archivpfad and _normalisiere_vergleichspfad(bestehender_archivpfad) == _normalisiere_vergleichspfad(voller_pfad):
+        print(f"Info: Abrechnung bereits vorhanden (ID: {abrechnung_id}), Archivpfad ist bereits korrekt gesetzt.")
+        return True
+
+    cursor.execute(
+        "UPDATE abrechnungen SET archivpfad = %s WHERE id = %s",
+        (voller_pfad, abrechnung_id),
+    )
+    cursor.connection.commit()
+    print(f"Info: Bestehender Datensatz aktualisiert (ID: {abrechnung_id}), Archivpfad nachgezogen.")
+    return True
+
+
+def pruefe_archiv_gegen_datenbank(cursor, archiv_pfad, muster=None, importiere_fehlende=False):
+    print("\nStarte optionalen Archiv-DB-Abgleich...")
+    print(f"Verwendeter Archivpfad aus .env: {archiv_pfad}")
+
+    if not os.path.isdir(archiv_pfad):
+        print(f"FEHLER: ARCHIVE_PATH ist kein gültiger Ordner oder nicht erreichbar: {archiv_pfad}")
+        return
+
+    archiv_dateien = []
+    verarbeitete_ordner = 0
+    zugriffsfehler = []
+
+    def _on_walk_error(error):
+        meldung = f"{type(error).__name__}: {error}"
+        zugriffsfehler.append(meldung)
+        print(f"WARNUNG: Ordner konnte nicht gelesen werden: {meldung}")
+
+    for ordner, _, dateien in os.walk(archiv_pfad, followlinks=True, onerror=_on_walk_error):
+        verarbeitete_ordner += 1
+        for datei in dateien:
+            if not datei.lower().endswith(".pdf"):
+                continue
+            voller_pfad = os.path.join(ordner, datei)
+            archiv_dateien.append((os.path.normpath(voller_pfad), _normalisiere_vergleichspfad(voller_pfad)))
+
+    print(
+        f"Archiv rekursiv durchsucht: {verarbeitete_ordner} Ordner geprüft, {len(archiv_dateien)} PDF-Datei(en) gefunden."
+    )
+    if zugriffsfehler:
+        print(f"Hinweis: {len(zugriffsfehler)} Ordner konnten nicht gelesen werden.")
+
+    if not archiv_dateien:
+        print("Keine PDF-Dateien im Archiv gefunden. Abgleich beendet.")
+        return
+
+    cursor.execute("SELECT archivpfad FROM abrechnungen WHERE archivpfad IS NOT NULL")
+    db_pfade = {
+        _normalisiere_vergleichspfad(archivpfad)
+        for (archivpfad,) in cursor.fetchall()
+        if archivpfad
+    }
+
+    fehlende_in_db = sorted(
+        originalpfad for originalpfad, vergleichspfad in archiv_dateien if vergleichspfad not in db_pfade
+    )
+
+    if not fehlende_in_db:
+        print(f"Archiv-DB-Abgleich erfolgreich: {len(archiv_dateien)} Archivdatei(en) geprüft, keine Lücken gefunden.")
+        return
+
+    print(
+        "WARNUNG: "
+        f"{len(fehlende_in_db)} von {len(archiv_dateien)} Archivdatei(en) sind nicht in der Datenbank hinterlegt."
+    )
+    print("Fehlende Archivdateien in der DB:")
+    for pfad in fehlende_in_db:
+        print(f" - {pfad}")
+
+    if not importiere_fehlende:
+        return
+
+    if muster is None:
+        print("FEHLER: Kein Dateimuster für den Import fehlender Archivdateien verfügbar.")
+        return
+
+    print("\nStarte Import der fehlenden Archivdateien in die Datenbank...")
+    importierte = 0
+    uebersprungen = 0
+
+    for voller_pfad in fehlende_in_db:
+        dateiname = os.path.basename(voller_pfad)
+        match = muster.match(dateiname)
+        if not match:
+            print(f"Warnung: Dateiname passt nicht zum FILE_PATTERN, überspringe: {voller_pfad}")
+            uebersprungen += 1
+            continue
+
+        personalnummer = match.group(1)
+        mitarbeiter_id = get_mitarbeiter_id(cursor, personalnummer)
+        if not mitarbeiter_id:
+            uebersprungen += 1
+            continue
+
+        if not pruefe_entgeltabrechnung_im_inhalt(voller_pfad):
+            print(f"Info: Schlüsselwort nicht im Inhalt gefunden, überspringe: {voller_pfad}")
+            uebersprungen += 1
+            continue
+
+        monat, jahr = extrahiere_monat_jahr_aus_pdf(voller_pfad)
+
+        try:
+            with open(voller_pfad, "rb") as datei:
+                pdf_inhalt = datei.read()
+        except Exception as e:
+            print(f"Fehler beim Einlesen der Archivdatei {voller_pfad}: {e}")
+            uebersprungen += 1
+            continue
+
+        try:
+            cursor.execute(
+                """
+                INSERT INTO abrechnungen (mitarbeiter_id, monat, jahr, pdf_inhalt, dateiname_original, archivpfad, status)
+                VALUES (%s, %s, %s, %s, %s, %s, 'neu') RETURNING id;
+                """,
+                (mitarbeiter_id, monat, jahr, pdf_inhalt, dateiname, voller_pfad),
+            )
+            neue_id = cursor.fetchone()[0]
+            cursor.connection.commit()
+            importierte += 1
+            print(f"Archivdatei in DB importiert (ID: {neue_id}): {voller_pfad}")
+        except psycopg.IntegrityError as e:
+            cursor.connection.rollback()
+            constraint_name = getattr(getattr(e, "diag", None), "constraint_name", None) or "unbekannt"
+            detail = getattr(getattr(e, "diag", None), "message_detail", None) or str(e)
+            print(
+                "Info: Archivdatei konnte nicht neu importiert werden "
+                f"(Constraint: {constraint_name}). Detail: {detail}"
+            )
+            try:
+                if _verknuepfe_archivdatei_mit_bestehendem_datensatz(
+                    cursor, mitarbeiter_id, monat, jahr, voller_pfad
+                ):
+                    continue
+            except Exception as link_error:
+                print(f"FEHLER beim Verknüpfen mit bestehendem Datensatz für {voller_pfad}: {link_error}")
+            uebersprungen += 1
+        except Exception as e:
+            print(f"FEHLER beim Importieren der Archivdatei {voller_pfad}: {e}")
+            cursor.connection.rollback()
+            uebersprungen += 1
+
+    print(
+        f"Import fehlender Archivdateien abgeschlossen: {importierte} importiert, {uebersprungen} übersprungen."
+    )
+
+
+def finde_und_speichere_abrechnungen(mit_archiv_abgleich=False, importiere_fehlende_archivdateien=False):
     try:
         config = lade_konfiguration()
     except Exception as e:
@@ -299,6 +472,15 @@ def finde_und_speichere_abrechnungen():
                         except Exception as e:
                             print(f"FEHLER beim Speichern in der DB für Datei {datei}: {e}")
                             conn.rollback()
+
+                if mit_archiv_abgleich or importiere_fehlende_archivdateien:
+                    conn.commit()
+                    pruefe_archiv_gegen_datenbank(
+                        cursor,
+                        config["archiv_pfad"],
+                        muster=config["muster"],
+                        importiere_fehlende=importiere_fehlende_archivdateien,
+                    )
     finally:
         if conn:
             conn.close()
@@ -321,4 +503,25 @@ if __name__ == "__main__":
         print("Bitte installieren: pip install -r requirements.txt")
         raise SystemExit(1)
 
-    finde_und_speichere_abrechnungen()
+    parser = argparse.ArgumentParser(
+        description="Scanne Lohnabrechnungen und speichere sie in der Datenbank."
+    )
+    parser.add_argument(
+        "--mit-archiv-abgleich",
+        action="store_true",
+        help="Prüft zusätzlich, ob alle PDF-Dateien im Archiv in der Datenbank hinterlegt sind.",
+    )
+    parser.add_argument(
+        "--archiv-fehlende-importieren",
+        action="store_true",
+        help=(
+            "Importiert beim Archiv-Abgleich fehlende Archiv-PDFs in die Datenbank. "
+            "Impliziert den Archiv-Abgleich."
+        ),
+    )
+    args = parser.parse_args()
+
+    finde_und_speichere_abrechnungen(
+        mit_archiv_abgleich=args.mit_archiv_abgleich,
+        importiere_fehlende_archivdateien=args.archiv_fehlende_importieren,
+    )

@@ -73,9 +73,21 @@ Der Scanner sucht PDFs, prüft den Inhalt, schreibt Datensätze in PostgreSQL un
 python scanner.py
 ```
 
+Optionaler Archiv-DB-Abgleich (nur bei Bedarf):
+
+```bash
+python scanner.py --mit-archiv-abgleich
+```
+
+Fehlende Archivdokumente beim Abgleich direkt in die DB importieren:
+
+```bash
+python scanner.py --archiv-fehlende-importieren
+```
+
 ### 2) Mailer ausführen
 
-Der Mailer holt alle Abrechnungen mit Status `neu`, versendet sie per SMTP und setzt den Status auf `gesendet` oder `fehler`.
+Der Mailer holt alle Abrechnungen, deren Status nicht `gesendet` ist (einschließlich `neu`, `fehler` und noch nicht gesetzter Statuswerte), versendet sie per SMTP und setzt den Status auf `gesendet` oder `fehler`.
 
 ```bash
 python mailer.py
@@ -91,4 +103,6 @@ python mailer.py
 - Der Scanner überspringt Ordner mit Namen `archiv` rekursiv.
 - Gefundene PDFs werden nur verarbeitet, wenn im Inhalt der ersten Seite `Entgeltabrechnung` vorkommt.
 - Bei Duplicate-Fehlern (`IntegrityError`) wird die Datei trotzdem archiviert.
-- Der Mailer verarbeitet ausschließlich Datensätze mit Status `neu`.
+- Mit `--mit-archiv-abgleich` prüft der Scanner zusätzlich, ob alle PDF-Dateien im Archiv in der Tabelle `abrechnungen` über `archivpfad` vorhanden sind.
+- Mit `--archiv-fehlende-importieren` werden beim Archiv-Abgleich fehlende Archiv-PDFs zusätzlich als neue Datensätze (Status `neu`) importiert.
+- Der Mailer verarbeitet alle Datensätze, deren Status nicht `gesendet` ist.

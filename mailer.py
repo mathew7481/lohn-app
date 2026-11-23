@@ -180,7 +180,9 @@ def sende_neue_abrechnungen():
         JOIN
             mitarbeiter AS m ON a.mitarbeiter_id = m.id
         WHERE
-            a.status = 'neu';
+            a.status IS DISTINCT FROM 'gesendet'
+        ORDER BY
+            a.id;
     """
 
     try:
@@ -195,13 +197,13 @@ def sende_neue_abrechnungen():
         return
 
     if not abrechnungen_zum_senden:
-        print("Keine neuen Abrechnungen gefunden.")
+        print("Keine nicht versendeten Abrechnungen gefunden.")
         conn.close()
         if tunnel:
             tunnel.stop()
         return
 
-    print(f"{len(abrechnungen_zum_senden)} neue Abrechnungen gefunden: Starte Versand...")
+    print(f"{len(abrechnungen_zum_senden)} nicht versendete Abrechnungen gefunden: Starte Versand...")
 
     with smtplib.SMTP(config["smtp"]["server"], config["smtp"]["port"]) as server:
         if config["smtp"]["use_starttls"]:
