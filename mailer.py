@@ -47,7 +47,7 @@ def lade_konfiguration():
                 "Hallo {name},\n\nim Anhang findest du deine Entgeltabrechnung{periode}.\n\n"
                 "Bei Fragen stehe ich dir gerne zur Verfügung.\n\nViele Grüße",
             ),
-            "lexoffice_email": os.getenv("LEXOFFICE_EMAIL"),
+            "copy_email": os.getenv("MAIL_COPY_EMAIL") or os.getenv("LEXOFFICE_EMAIL"),
         },
         "db": {
             "dbname": os.getenv("DB_NAME"),
@@ -247,23 +247,23 @@ def sende_neue_abrechnungen():
                 print(f"❌ Fehler beim Senden an {email}: {e}")
                 neuer_status = "fehler"
 
-            # Kopie an LexOffice senden (ohne Statusänderung)
-            lexoffice_email = config["mail"].get("lexoffice_email")
-            if lexoffice_email:
+            # Kopie an konfiguriertes Postfach senden (ohne Statusänderung)
+            copy_email = config["mail"].get("copy_email")
+            if copy_email:
                 try:
-                    lexoffice_msg = MIMEMultipart("mixed")
-                    lexoffice_msg["From"] = config["smtp"]["user"]
-                    lexoffice_msg["To"] = lexoffice_email
-                    lexoffice_msg["Subject"] = f"Kopie: {config['mail']['betreff'].format(periode=periode)}"
-                    lexoffice_msg.attach(MIMEText(config["mail"]["fallback"].format(name=voller_name, periode=periode), "plain", "utf-8"))
-                    lexoffice_msg.attach(MIMEText(html_body, "html", "utf-8"))
-                    lexoffice_anhang = MIMEApplication(pdf_inhalt, "pdf")
-                    lexoffice_anhang.add_header("Content-Disposition", "attachment", filename=dateiname)
-                    lexoffice_msg.attach(lexoffice_anhang)
-                    server.send_message(lexoffice_msg)
-                    print(f"✅ Kopie an LexOffice ({lexoffice_email}) wurde erfolgreich gesendet.")
+                    copy_msg = MIMEMultipart("mixed")
+                    copy_msg["From"] = config["smtp"]["user"]
+                    copy_msg["To"] = copy_email
+                    copy_msg["Subject"] = f"Kopie: {config['mail']['betreff'].format(periode=periode)}"
+                    copy_msg.attach(MIMEText(config["mail"]["fallback"].format(name=voller_name, periode=periode), "plain", "utf-8"))
+                    copy_msg.attach(MIMEText(html_body, "html", "utf-8"))
+                    copy_anhang = MIMEApplication(pdf_inhalt, "pdf")
+                    copy_anhang.add_header("Content-Disposition", "attachment", filename=dateiname)
+                    copy_msg.attach(copy_anhang)
+                    server.send_message(copy_msg)
+                    print(f"✅ Kopie an {copy_email} wurde erfolgreich gesendet.")
                 except Exception as e:
-                    print(f"❌ Fehler beim Senden der Kopie an LexOffice: {e}")
+                    print(f"❌ Fehler beim Senden der Kopie an {copy_email}: {e}")
 
             try:
                 with conn.cursor() as cursor:

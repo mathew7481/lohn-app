@@ -41,6 +41,7 @@ Pfade sind plattformübergreifend nutzbar:
 - `SMTP_USE_STARTTLS` (`true`/`false`, Default: `true`)
 - `EMAIL_SUBJECT_TEMPLATE` (Default: `Ihre Entgeltabrechnung{periode}`)
 - `EMAIL_TEXT_FALLBACK` (Plaintext-Text mit Platzhaltern `{name}` und `{periode}`)
+- `MAIL_COPY_EMAIL` (optional: erhält pro Versand eine Kopie der Abrechnungsmail)
 
 ### PostgreSQL
 
@@ -108,3 +109,4 @@ python mailer.py
 - Mit `--mit-archiv-abgleich` prüft der Scanner zusätzlich, ob alle PDF-Dateien im Archiv in der Tabelle `abrechnungen` über `archivpfad` vorhanden sind.
 - Mit `--archiv-fehlende-importieren` werden beim Archiv-Abgleich fehlende Archiv-PDFs zusätzlich als neue Datensätze (Status `neu`) importiert.
 - Der Mailer verarbeitet alle Datensätze, deren Status nicht `gesendet` ist.
+- Wenn `MAIL_COPY_EMAIL` gesetzt ist, sendet der Mailer beim Versand jeder Abrechnung zusätzlich eine Kopie an diese Adresse.
