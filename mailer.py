@@ -9,6 +9,35 @@ from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
 
 
+def _parse_dokument_kopie_regeln(raw_value):
+    if not raw_value:
+        return []
+
+    regeln = []
+    for teil in raw_value.split(";"):
+        eintrag = teil.strip()
+        if not eintrag:
+            continue
+
+        if "=" not in eintrag:
+            raise ValueError(
+                "Ungültiges Format in DOCUMENT_COPY_RULES. Erwartet: stichwort=email;stichwort2=email2"
+            )
+
+        stichwort, email = eintrag.split("=", 1)
+        stichwort = stichwort.strip().lower()
+        email = email.strip()
+
+        if not stichwort or not email:
+            raise ValueError(
+                "Ungültige DOCUMENT_COPY_RULES: Stichwort oder E-Mail ist leer."
+            )
+
+        regeln.append({"stichwort": stichwort, "email": email})
+
+    return regeln
+
+
 def _as_bool(value, default=False):
     if value is None:
         return default
@@ -48,6 +77,7 @@ def lade_konfiguration():
                 "Bei Fragen stehe ich dir gerne zur Verfügung.\n\nViele Grüße",
             ),
             "copy_email": os.getenv("MAIL_COPY_EMAIL") or os.getenv("LEXOFFICE_EMAIL"),
+            "dokument_kopie_regeln": _parse_dokument_kopie_regeln(os.getenv("DOCUMENT_COPY_RULES")),
         },
         "db": {
             "dbname": os.getenv("DB_NAME"),
@@ -204,6 +234,7 @@ def sende_neue_abrechnungen():
         return
 
     print(f"{len(abrechnungen_zum_senden)} nicht versendete Abrechnungen gefunden: Starte Versand...")
+    gesendete_dokumentkopien = set()
 
     with smtplib.SMTP(config["smtp"]["server"], config["smtp"]["port"]) as server:
         if config["smtp"]["use_starttls"]:
@@ -264,6 +295,76 @@ def sende_neue_abrechnungen():
                     print(f"✅ Kopie an {copy_email} wurde erfolgreich gesendet.")
                 except Exception as e:
                     print(f"❌ Fehler beim Senden der Kopie an {copy_email}: {e}")
+
+            dokument_kopie_regeln = config["mail"].get("dokument_kopie_regeln", [])
+            for regel in dokument_kopie_regeln:
+                regel_schluessel = (monat, jahr, regel["stichwort"], regel["email"])
+                if regel_schluessel in gesendete_dokumentkopien:
+                    continue
+
+                try:
+                    with conn.cursor() as cursor:
+                        suchmuster = f"%{regel['stichwort']}%"
+                        cursor.execute(
+                            """
+                            SELECT id, dateiname_original, dokument_inhalt
+                            FROM abrechnungsdokumente
+                            WHERE monat IS NOT DISTINCT FROM %s
+                              AND jahr IS NOT DISTINCT FROM %s
+                              AND (
+                                LOWER(COALESCE(dateiname_original, '')) LIKE %s
+                                OR LOWER(COALESCE(text_inhalt, '')) LIKE %s
+                              )
+                            ORDER BY id;
+                            """,
+                            (monat, jahr, suchmuster, suchmuster),
+                        )
+                        dokumente = cursor.fetchall()
+                except Exception as e:
+                    print(
+                        f"❌ Fehler beim Laden der Zusatzdokumente für Stichwort '{regel['stichwort']}' ({monat} {jahr}): {e}"
+                    )
+                    continue
+
+                if not dokumente:
+                    continue
+
+                try:
+                    dokument_msg = MIMEMultipart("mixed")
+                    dokument_msg["From"] = config["smtp"]["user"]
+                    dokument_msg["To"] = regel["email"]
+                    dokument_msg["Subject"] = f"Dokumentkopie Entgeltabrechnung{periode}"
+
+                    dokument_msg.attach(
+                        MIMEText(
+                            (
+                                f"Hallo,\n\n"
+                                f"anbei die Zusatzdokumente zur Periode{periode}, "
+                                f"passend zum Stichwort '{regel['stichwort']}'.\n"
+                            ),
+                            "plain",
+                            "utf-8",
+                        )
+                    )
+
+                    for _, dokument_dateiname, dokument_inhalt in dokumente:
+                        dokument_anhang = MIMEApplication(dokument_inhalt)
+                        dokument_anhang.add_header(
+                            "Content-Disposition",
+                            "attachment",
+                            filename=dokument_dateiname,
+                        )
+                        dokument_msg.attach(dokument_anhang)
+
+                    server.send_message(dokument_msg)
+                    gesendete_dokumentkopien.add(regel_schluessel)
+                    print(
+                        f"✅ Zusatzdokumente für '{regel['stichwort']}' ({monat} {jahr}) an {regel['email']} gesendet."
+                    )
+                except Exception as e:
+                    print(
+                        f"❌ Fehler beim Senden der Zusatzdokumente für '{regel['stichwort']}' an {regel['email']}: {e}"
+                    )
 
             try:
                 with conn.cursor() as cursor:

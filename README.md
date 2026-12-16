@@ -42,6 +42,12 @@ Pfade sind plattformübergreifend nutzbar:
 - `EMAIL_SUBJECT_TEMPLATE` (Default: `Ihre Entgeltabrechnung{periode}`)
 - `EMAIL_TEXT_FALLBACK` (Plaintext-Text mit Platzhaltern `{name}` und `{periode}`)
 - `MAIL_COPY_EMAIL` (optional: erhält pro Versand eine Kopie der Abrechnungsmail)
+- `DOCUMENT_COPY_RULES` (optional: Zusatzdokument-Kopien je Periode, Format `stichwort=email;stichwort2=email2`)
+
+Beispiele für `DOCUMENT_COPY_RULES`:
+
+- `beitragsnachweis=buchhaltung@example.com;krankenkasse=hr@example.com`
+- `lohnjournal=steuerberater@example.com;sv-meldung=personal@example.com`
 
 ### PostgreSQL
 
@@ -50,6 +56,12 @@ Pfade sind plattformübergreifend nutzbar:
 - `DB_PASSWORD`
 - `DB_HOST` (Default: `127.0.0.1`)
 - `DB_PORT` (Default: `5432`)
+
+Vor der Nutzung der Zusatzdokument-Logik die Tabelle `abrechnungsdokumente` anlegen:
+
+```bash
+psql -d <DB_NAME> -f create_abrechnungsdokumente.sql
+```
 
 ### SSH-Tunnel (optional)
 
@@ -105,8 +117,10 @@ python mailer.py
 - Der Scanner überspringt Ordner mit Namen `archiv` rekursiv.
 - ZIP-Dateien im Startordner (`SCAN_ROOT_PATH`) werden temporär entpackt, mitgescannt und danach nach `ARCHIVE_PATH/ZIP` verschoben.
 - Gefundene PDFs werden nur verarbeitet, wenn im Inhalt der ersten Seite `Entgeltabrechnung` vorkommt.
+- Sonstige Dateien aus ZIPs werden je erkannter Periode in `abrechnungsdokumente` gespeichert.
 - Bei Duplicate-Fehlern (`IntegrityError`) wird die Datei trotzdem archiviert.
 - Mit `--mit-archiv-abgleich` prüft der Scanner zusätzlich, ob alle PDF-Dateien im Archiv in der Tabelle `abrechnungen` über `archivpfad` vorhanden sind.
 - Mit `--archiv-fehlende-importieren` werden beim Archiv-Abgleich fehlende Archiv-PDFs zusätzlich als neue Datensätze (Status `neu`) importiert.
 - Der Mailer verarbeitet alle Datensätze, deren Status nicht `gesendet` ist.
 - Wenn `MAIL_COPY_EMAIL` gesetzt ist, sendet der Mailer beim Versand jeder Abrechnung zusätzlich eine Kopie an diese Adresse.
+- Wenn `DOCUMENT_COPY_RULES` gesetzt ist, sendet der Mailer pro Periode passende Zusatzdokumente aus `abrechnungsdokumente` an die je Stichwort konfigurierte E-Mail.

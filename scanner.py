@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -452,22 +453,116 @@ def _verschiebe_zip_ins_archiv(quellpfad, archiv_pfad):
         print(f"WARNUNG: ZIP-Datei konnte nicht archiviert werden ({quellpfad}): {e}")
 
 
+def _extrahiere_text_fuer_suche(dateipfad):
+    dateiendung = os.path.splitext(dateipfad)[1].lower()
+
+    if dateiendung == ".pdf":
+        try:
+            with open(dateipfad, "rb") as datei:
+                pdf_reader = PyPDF2.PdfReader(datei)
+                texte = []
+                for seite in pdf_reader.pages[:5]:
+                    texte.append(seite.extract_text() or "")
+                return "\n".join(texte).strip() or None
+        except Exception as e:
+            print(f"WARNUNG: Text konnte aus PDF nicht extrahiert werden ({dateipfad}): {e}")
+            return None
+
+    if dateiendung in {".txt", ".csv", ".xml", ".json", ".html", ".htm"}:
+        try:
+            with open(dateipfad, "r", encoding="utf-8", errors="ignore") as datei:
+                text = datei.read()
+            return text.strip() or None
+        except Exception as e:
+            print(f"WARNUNG: Textdatei konnte nicht gelesen werden ({dateipfad}): {e}")
+            return None
+
+    return None
+
+
+def _importiere_sonstige_zip_dokumente(cursor, dateipfade, perioden, zip_quellpfad, zip_stammordner):
+    if not dateipfade:
+        return
+
+    if not perioden:
+        print(f"WARNUNG: Keine Periode im ZIP erkannt, sonstige Dokumente werden übersprungen: {zip_quellpfad}")
+        return
+
+    importiert = 0
+    uebersprungen = 0
+
+    for dateipfad in dateipfade:
+        if not os.path.isfile(dateipfad):
+            uebersprungen += 1
+            continue
+
+        dateiname = os.path.basename(dateipfad)
+        relativer_pfad = os.path.relpath(dateipfad, zip_stammordner)
+
+        try:
+            with open(dateipfad, "rb") as datei:
+                dokument_inhalt = datei.read()
+        except Exception as e:
+            print(f"WARNUNG: Datei konnte nicht gelesen werden ({dateipfad}): {e}")
+            uebersprungen += 1
+            continue
+
+        dokument_hash = hashlib.sha256(dokument_inhalt).hexdigest()
+        text_inhalt = _extrahiere_text_fuer_suche(dateipfad)
+
+        for monat, jahr in sorted(perioden):
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO abrechnungsdokumente
+                        (monat, jahr, dateiname_original, dateipfad_im_zip, dokument_inhalt, dokument_hash, text_inhalt, quelle_zip)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (monat, jahr, dokument_hash) DO NOTHING
+                    RETURNING id;
+                    """,
+                    (
+                        monat,
+                        jahr,
+                        dateiname,
+                        relativer_pfad,
+                        dokument_inhalt,
+                        dokument_hash,
+                        text_inhalt,
+                        os.path.basename(zip_quellpfad),
+                    ),
+                )
+                neue_zeile = cursor.fetchone()
+                if neue_zeile:
+                    importiert += 1
+                else:
+                    uebersprungen += 1
+            except Exception as e:
+                print(f"FEHLER beim Speichern von Zusatzdokument '{dateiname}' ({monat} {jahr}): {e}")
+                cursor.connection.rollback()
+                uebersprungen += 1
+
+    print(
+        f"Zusatzdokumente aus ZIP verarbeitet ({os.path.basename(zip_quellpfad)}): "
+        f"{importiert} importiert, {uebersprungen} übersprungen."
+    )
+
+
 def _verarbeite_pdf_datei(cursor, config, voller_pfad, dateiname):
     match = config["muster"].match(dateiname)
     if not match:
-        return
+        return {"verarbeitet": False, "monat": None, "jahr": None}
 
     personalnummer = match.group(1)
 
     if not pruefe_entgeltabrechnung_im_inhalt(voller_pfad):
         print(f"Info: Schlüsselwort nicht im Inhalt gefunden, überspringe: {dateiname}")
-        return
+        return {"verarbeitet": False, "monat": None, "jahr": None}
 
     print(f"\nGefunden: {dateiname} -> Personalnummer: {personalnummer}")
 
     mitarbeiter_id = get_mitarbeiter_id(cursor, personalnummer)
     if not mitarbeiter_id:
-        return
+        return {"verarbeitet": False, "monat": None, "jahr": None}
 
     monat, jahr = extrahiere_monat_jahr_aus_pdf(voller_pfad)
     try:
@@ -475,7 +570,7 @@ def _verarbeite_pdf_datei(cursor, config, voller_pfad, dateiname):
             pdf_inhalt = f.read()
     except Exception as e:
         print(f"Fehler beim Einlesen der Datei {voller_pfad}: {e}")
-        return
+        return {"verarbeitet": False, "monat": None, "jahr": None}
 
     try:
         cursor.execute(
@@ -494,6 +589,7 @@ def _verarbeite_pdf_datei(cursor, config, voller_pfad, dateiname):
                 "UPDATE abrechnungen SET archivpfad = %s WHERE id = %s",
                 (archivpfad, neue_id),
             )
+        return {"verarbeitet": True, "monat": monat, "jahr": jahr}
 
     except psycopg.IntegrityError:
         print(
@@ -501,9 +597,11 @@ def _verarbeite_pdf_datei(cursor, config, voller_pfad, dateiname):
         )
         archiviere_datei(voller_pfad, monat, jahr, config["archiv_pfad"])
         cursor.connection.rollback()
+        return {"verarbeitet": True, "monat": monat, "jahr": jahr}
     except Exception as e:
         print(f"FEHLER beim Speichern in der DB für Datei {dateiname}: {e}")
         cursor.connection.rollback()
+        return {"verarbeitet": False, "monat": None, "jahr": None}
 
 
 def finde_und_speichere_abrechnungen(mit_archiv_abgleich=False, importiere_fehlende_archivdateien=False):
@@ -529,10 +627,17 @@ def finde_und_speichere_abrechnungen(mit_archiv_abgleich=False, importiere_fehle
                         config["ordner_pfad"], zip_temp_basis
                     )
                     entpackte_ordner = [zielordner for _, zielordner in entpackte_zip_quellen]
+                    entpackte_ordner_zu_zip = {
+                        zielordner: zip_quellpfad for zip_quellpfad, zielordner in entpackte_zip_quellen
+                    }
 
                     scan_wurzeln = [config["ordner_pfad"]] + entpackte_ordner
 
                     for scan_wurzel in scan_wurzeln:
+                        ist_zip_wurzel = scan_wurzel in entpackte_ordner_zu_zip
+                        perioden_im_zip = set()
+                        sonstige_zip_dateien = []
+
                         for ordner, unterordner, dateien in os.walk(scan_wurzel):
                             if os.path.basename(ordner).lower() == "archiv":
                                 unterordner[:] = []
@@ -540,7 +645,21 @@ def finde_und_speichere_abrechnungen(mit_archiv_abgleich=False, importiere_fehle
 
                             for datei in dateien:
                                 voller_pfad = os.path.join(ordner, datei)
-                                _verarbeite_pdf_datei(cursor, config, voller_pfad, datei)
+                                verarbeitung = _verarbeite_pdf_datei(cursor, config, voller_pfad, datei)
+                                if ist_zip_wurzel:
+                                    if verarbeitung["verarbeitet"] and verarbeitung["monat"] and verarbeitung["jahr"]:
+                                        perioden_im_zip.add((verarbeitung["monat"], verarbeitung["jahr"]))
+                                    else:
+                                        sonstige_zip_dateien.append(voller_pfad)
+
+                        if ist_zip_wurzel:
+                            _importiere_sonstige_zip_dokumente(
+                                cursor,
+                                sonstige_zip_dateien,
+                                perioden_im_zip,
+                                entpackte_ordner_zu_zip[scan_wurzel],
+                                scan_wurzel,
+                            )
 
                     for zip_quellpfad, _ in entpackte_zip_quellen:
                         _verschiebe_zip_ins_archiv(zip_quellpfad, config["archiv_pfad"])
