@@ -2,6 +2,8 @@ import argparse
 import os
 import re
 import shutil
+import tempfile
+import zipfile
 
 import PyPDF2
 import psycopg
@@ -396,6 +398,114 @@ def pruefe_archiv_gegen_datenbank(cursor, archiv_pfad, muster=None, importiere_f
     )
 
 
+def _entpacke_zip_dateien_aus_startordner(startordner, zielordner):
+    entpackte_zip_quellen = []
+    try:
+        eintraege = os.listdir(startordner)
+    except Exception as e:
+        print(f"WARNUNG: Startordner konnte nicht gelesen werden ({startordner}): {e}")
+        return entpackte_zip_quellen
+
+    zip_dateien = [
+        os.path.join(startordner, dateiname)
+        for dateiname in eintraege
+        if os.path.isfile(os.path.join(startordner, dateiname)) and dateiname.lower().endswith(".zip")
+    ]
+
+    if not zip_dateien:
+        return entpackte_zip_quellen
+
+    print(f"\nZIP-Prüfung: {len(zip_dateien)} ZIP-Datei(en) im Startordner gefunden.")
+    for zip_pfad in zip_dateien:
+        zip_basisname = os.path.splitext(os.path.basename(zip_pfad))[0]
+        zip_zielordner = os.path.join(zielordner, zip_basisname)
+        os.makedirs(zip_zielordner, exist_ok=True)
+
+        try:
+            with zipfile.ZipFile(zip_pfad, "r") as zip_datei:
+                zip_datei.extractall(zip_zielordner)
+            entpackte_zip_quellen.append((zip_pfad, zip_zielordner))
+            print(f"ZIP entpackt: {zip_pfad}")
+        except zipfile.BadZipFile:
+            print(f"WARNUNG: Ungültige ZIP-Datei, überspringe: {zip_pfad}")
+        except Exception as e:
+            print(f"WARNUNG: ZIP konnte nicht entpackt werden ({zip_pfad}): {e}")
+
+    return entpackte_zip_quellen
+
+
+def _verschiebe_zip_ins_archiv(quellpfad, archiv_pfad):
+    zip_archiv_ordner = os.path.join(archiv_pfad, "ZIP")
+    os.makedirs(zip_archiv_ordner, exist_ok=True)
+
+    basisname, endung = os.path.splitext(os.path.basename(quellpfad))
+    zielpfad = os.path.join(zip_archiv_ordner, f"{basisname}{endung}")
+    zaehler = 1
+    while os.path.exists(zielpfad):
+        zielpfad = os.path.join(zip_archiv_ordner, f"{basisname}_{zaehler}{endung}")
+        zaehler += 1
+
+    try:
+        shutil.move(quellpfad, zielpfad)
+        print(f"ZIP-Datei archiviert: {zielpfad}")
+    except Exception as e:
+        print(f"WARNUNG: ZIP-Datei konnte nicht archiviert werden ({quellpfad}): {e}")
+
+
+def _verarbeite_pdf_datei(cursor, config, voller_pfad, dateiname):
+    match = config["muster"].match(dateiname)
+    if not match:
+        return
+
+    personalnummer = match.group(1)
+
+    if not pruefe_entgeltabrechnung_im_inhalt(voller_pfad):
+        print(f"Info: Schlüsselwort nicht im Inhalt gefunden, überspringe: {dateiname}")
+        return
+
+    print(f"\nGefunden: {dateiname} -> Personalnummer: {personalnummer}")
+
+    mitarbeiter_id = get_mitarbeiter_id(cursor, personalnummer)
+    if not mitarbeiter_id:
+        return
+
+    monat, jahr = extrahiere_monat_jahr_aus_pdf(voller_pfad)
+    try:
+        with open(voller_pfad, "rb") as f:
+            pdf_inhalt = f.read()
+    except Exception as e:
+        print(f"Fehler beim Einlesen der Datei {voller_pfad}: {e}")
+        return
+
+    try:
+        cursor.execute(
+            """
+            INSERT INTO abrechnungen (mitarbeiter_id, monat, jahr, pdf_inhalt, dateiname_original, status)
+            VALUES (%s, %s, %s, %s, %s, 'neu') RETURNING id;
+            """,
+            (mitarbeiter_id, monat, jahr, pdf_inhalt, dateiname),
+        )
+        neue_id = cursor.fetchone()[0]
+        print(f"Abrechnung erfolgreich in DB gespeichert (ID: {neue_id}).")
+
+        archivpfad = archiviere_datei(voller_pfad, monat, jahr, config["archiv_pfad"])
+        if archivpfad:
+            cursor.execute(
+                "UPDATE abrechnungen SET archivpfad = %s WHERE id = %s",
+                (archivpfad, neue_id),
+            )
+
+    except psycopg.IntegrityError:
+        print(
+            f"Info: Diese Abrechnung (ID {mitarbeiter_id}, {monat} {jahr}) existiert bereits in der DB. Archiviere trotzdem."
+        )
+        archiviere_datei(voller_pfad, monat, jahr, config["archiv_pfad"])
+        cursor.connection.rollback()
+    except Exception as e:
+        print(f"FEHLER beim Speichern in der DB für Datei {dateiname}: {e}")
+        cursor.connection.rollback()
+
+
 def finde_und_speichere_abrechnungen(mit_archiv_abgleich=False, importiere_fehlende_archivdateien=False):
     try:
         config = lade_konfiguration()
@@ -414,64 +524,26 @@ def finde_und_speichere_abrechnungen(mit_archiv_abgleich=False, importiere_fehle
     try:
         with conn:
             with conn.cursor() as cursor:
-                for ordner, unterordner, dateien in os.walk(config["ordner_pfad"]):
-                    if os.path.basename(ordner).lower() == "archiv":
-                        unterordner[:] = []
-                        continue
+                with tempfile.TemporaryDirectory(prefix="lohn_scan_zip_") as zip_temp_basis:
+                    entpackte_zip_quellen = _entpacke_zip_dateien_aus_startordner(
+                        config["ordner_pfad"], zip_temp_basis
+                    )
+                    entpackte_ordner = [zielordner for _, zielordner in entpackte_zip_quellen]
 
-                    for datei in dateien:
-                        match = config["muster"].match(datei)
-                        if not match:
-                            continue
+                    scan_wurzeln = [config["ordner_pfad"]] + entpackte_ordner
 
-                        personalnummer = match.group(1)
-                        voller_pfad = os.path.join(ordner, datei)
+                    for scan_wurzel in scan_wurzeln:
+                        for ordner, unterordner, dateien in os.walk(scan_wurzel):
+                            if os.path.basename(ordner).lower() == "archiv":
+                                unterordner[:] = []
+                                continue
 
-                        if not pruefe_entgeltabrechnung_im_inhalt(voller_pfad):
-                            print(f"Info: Schlüsselwort nicht im Inhalt gefunden, überspringe: {datei}")
-                            continue
+                            for datei in dateien:
+                                voller_pfad = os.path.join(ordner, datei)
+                                _verarbeite_pdf_datei(cursor, config, voller_pfad, datei)
 
-                        print(f"\nGefunden: {datei} -> Personalnummer: {personalnummer}")
-
-                        mitarbeiter_id = get_mitarbeiter_id(cursor, personalnummer)
-                        if not mitarbeiter_id:
-                            continue
-
-                        monat, jahr = extrahiere_monat_jahr_aus_pdf(voller_pfad)
-                        try:
-                            with open(voller_pfad, "rb") as f:
-                                pdf_inhalt = f.read()
-                        except Exception as e:
-                            print(f"Fehler beim Einlesen der Datei {voller_pfad}: {e}")
-                            continue
-
-                        try:
-                            cursor.execute(
-                                """
-                                INSERT INTO abrechnungen (mitarbeiter_id, monat, jahr, pdf_inhalt, dateiname_original, status)
-                                VALUES (%s, %s, %s, %s, %s, 'neu') RETURNING id;
-                                """,
-                                (mitarbeiter_id, monat, jahr, pdf_inhalt, datei),
-                            )
-                            neue_id = cursor.fetchone()[0]
-                            print(f"Abrechnung erfolgreich in DB gespeichert (ID: {neue_id}).")
-
-                            archivpfad = archiviere_datei(voller_pfad, monat, jahr, config["archiv_pfad"])
-                            if archivpfad:
-                                cursor.execute(
-                                    "UPDATE abrechnungen SET archivpfad = %s WHERE id = %s",
-                                    (archivpfad, neue_id),
-                                )
-
-                        except psycopg.IntegrityError:
-                            print(
-                                f"Info: Diese Abrechnung (ID {mitarbeiter_id}, {monat} {jahr}) existiert bereits in der DB. Archiviere trotzdem."
-                            )
-                            archiviere_datei(voller_pfad, monat, jahr, config["archiv_pfad"])
-                            conn.rollback()
-                        except Exception as e:
-                            print(f"FEHLER beim Speichern in der DB für Datei {datei}: {e}")
-                            conn.rollback()
+                    for zip_quellpfad, _ in entpackte_zip_quellen:
+                        _verschiebe_zip_ins_archiv(zip_quellpfad, config["archiv_pfad"])
 
                 if mit_archiv_abgleich or importiere_fehlende_archivdateien:
                     conn.commit()

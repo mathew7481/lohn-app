@@ -68,6 +68,7 @@ Pfade sind plattformübergreifend nutzbar:
 ### 1) Scanner ausführen
 
 Der Scanner sucht PDFs, prüft den Inhalt, schreibt Datensätze in PostgreSQL und archiviert Dateien.
+Zusätzlich werden ZIP-Dateien direkt im Startordner (`SCAN_ROOT_PATH`) automatisch entpackt und ihre Inhalte ebenfalls nach passenden Abrechnungs-PDFs durchsucht. Nach dem Scan werden diese ZIP-Dateien nach `ARCHIVE_PATH/ZIP` verschoben.
 
 ```bash
 python scanner.py
@@ -101,6 +102,7 @@ python mailer.py
 ## Hinweise
 
 - Der Scanner überspringt Ordner mit Namen `archiv` rekursiv.
+- ZIP-Dateien im Startordner (`SCAN_ROOT_PATH`) werden temporär entpackt, mitgescannt und danach nach `ARCHIVE_PATH/ZIP` verschoben.
 - Gefundene PDFs werden nur verarbeitet, wenn im Inhalt der ersten Seite `Entgeltabrechnung` vorkommt.
 - Bei Duplicate-Fehlern (`IntegrityError`) wird die Datei trotzdem archiviert.
 - Mit `--mit-archiv-abgleich` prüft der Scanner zusätzlich, ob alle PDF-Dateien im Archiv in der Tabelle `abrechnungen` über `archivpfad` vorhanden sind.
